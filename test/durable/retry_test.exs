@@ -7,7 +7,16 @@ defmodule Durable.RetryTest do
   use Durable.DataCase, async: false
 
   alias Durable.Config
-  alias Durable.Storage.Schemas.{StepExecution, WorkflowExecution}
+
+  alias Durable.Storage.Schemas.{
+    PendingEvent,
+    PendingInput,
+    StepExecution,
+    WaitGroup,
+    WorkflowExecution
+  }
+
+  alias Durable.Wait.TimeoutWorker
 
   import Durable.DataCase, only: [create_and_execute_workflow: 2]
   import Ecto.Query
@@ -353,6 +362,261 @@ defmodule Durable.RetryTest do
       assert reloaded_fresh.status == :completed
       assert reloaded_fresh.retry_count == 0
       refute Map.has_key?(reloaded_fresh.context, "__durable_retry_epoch")
+    end
+
+    test "wait admission rejects reserved retry epoch key across primitives, external APIs, and schemas" do
+      assert_raise ArgumentError, ~r/reserved wait name/, fn ->
+        Durable.Wait.wait_for_input("__durable_retry_epoch")
+      end
+
+      assert_raise ArgumentError, ~r/reserved wait name/, fn ->
+        Durable.Wait.wait_for_event("__durable_retry_epoch")
+      end
+
+      assert_raise ArgumentError, ~r/reserved wait name/, fn ->
+        Durable.Wait.wait_for_any(["ok", "__durable_retry_epoch"])
+      end
+
+      assert_raise ArgumentError, ~r/reserved wait name/, fn ->
+        Durable.Wait.wait_for_all(["ok", "__durable_retry_epoch"])
+      end
+
+      wf_id = Ecto.UUID.generate()
+
+      assert Durable.Wait.provide_input(wf_id, "__durable_retry_epoch", %{}) ==
+               {:error, :reserved_wait_name}
+
+      assert Durable.Wait.send_event(wf_id, "__durable_retry_epoch", %{}) ==
+               {:error, :reserved_wait_name}
+
+      refute PendingInput.changeset(%PendingInput{}, %{
+               workflow_id: wf_id,
+               input_name: "__durable_retry_epoch",
+               step_name: "wait"
+             }).valid?
+
+      refute PendingEvent.changeset(%PendingEvent{}, %{
+               workflow_id: wf_id,
+               event_name: "__durable_retry_epoch",
+               step_name: "wait"
+             }).valid?
+
+      refute WaitGroup.changeset(%WaitGroup{}, %{
+               workflow_id: wf_id,
+               step_name: "wait",
+               wait_type: :any,
+               event_names: ["ok", "__durable_retry_epoch"]
+             }).valid?
+    end
+
+    test "timeout resume cannot inject a forged retry epoch on a never-retried root run and preserves epoch on a retried run" do
+      config = Config.get(Durable)
+      repo = config.repo
+
+      start_supervised!({TimeoutWorker, config: config, interval: 60_000})
+
+      Process.put(:retry_input_test_pid, self())
+      Process.put(:retry_first_step_fail, false)
+
+      on_exit(fn ->
+        Process.delete(:retry_input_test_pid)
+        Process.delete(:retry_first_step_fail)
+      end)
+
+      past = DateTime.add(DateTime.utc_now(), -60, :second)
+
+      # 1. Never-retried root run with legacy/bypassed PendingInput on reserved key timing out with 7
+      {:ok, input_exec} =
+        %WorkflowExecution{}
+        |> Ecto.Changeset.change(%{
+          workflow_module: Atom.to_string(FirstStepRetryInputWorkflow),
+          workflow_name: "first_step_retry_input_wf",
+          status: :waiting,
+          queue: "default",
+          priority: 0,
+          input: %{"repo" => "acme/tmo-input"},
+          context: %{},
+          current_step: "ingest",
+          retry_count: 0
+        })
+        |> repo.insert()
+
+      %PendingInput{}
+      |> Ecto.Changeset.change(%{
+        workflow_id: input_exec.id,
+        input_name: "__durable_retry_epoch",
+        step_name: "ingest",
+        status: :pending,
+        timeout_at: past,
+        timeout_value: %{"__value__" => 7},
+        on_timeout: :resume
+      })
+      |> repo.insert!()
+
+      # 2. Never-retried root run with legacy/bypassed PendingEvent on reserved key timing out with 7
+      {:ok, event_exec} =
+        %WorkflowExecution{}
+        |> Ecto.Changeset.change(%{
+          workflow_module: Atom.to_string(FirstStepRetryInputWorkflow),
+          workflow_name: "first_step_retry_input_wf",
+          status: :waiting,
+          queue: "default",
+          priority: 0,
+          input: %{"repo" => "acme/tmo-event"},
+          context: %{},
+          current_step: "ingest",
+          retry_count: 0
+        })
+        |> repo.insert()
+
+      %PendingEvent{}
+      |> Ecto.Changeset.change(%{
+        workflow_id: event_exec.id,
+        event_name: "__durable_retry_epoch",
+        step_name: "ingest",
+        status: :pending,
+        wait_type: :single,
+        timeout_at: past,
+        timeout_value: %{"__value__" => 7},
+        on_timeout: :resume
+      })
+      |> repo.insert!()
+
+      # 3. Genuinely retried run (retry_count == 1) waiting on normal event timing out -> keeps epoch 1
+      {:ok, retried_wait_exec} =
+        %WorkflowExecution{}
+        |> Ecto.Changeset.change(%{
+          workflow_module: Atom.to_string(FirstStepRetryInputWorkflow),
+          workflow_name: "first_step_retry_input_wf",
+          status: :waiting,
+          queue: "default",
+          priority: 0,
+          input: %{"repo" => "acme/tmo-retried"},
+          context: %{"__durable_retry_epoch" => 1, "repo" => "acme/tmo-retried"},
+          current_step: "ingest",
+          retry_count: 1
+        })
+        |> repo.insert()
+
+      %PendingEvent{}
+      |> Ecto.Changeset.change(%{
+        workflow_id: retried_wait_exec.id,
+        event_name: "approval",
+        step_name: "ingest",
+        status: :pending,
+        wait_type: :single,
+        timeout_at: past,
+        timeout_value: %{"__value__" => "timed_out"},
+        on_timeout: :resume
+      })
+      |> repo.insert!()
+
+      TimeoutWorker.check_timeouts(Durable)
+      _ = :sys.get_state(TimeoutWorker.worker_name(Durable))
+
+      # Both never-retried runs must have NO forged epoch in persisted SQLite checkpoint and observe epoch 0
+      for exec <- [input_exec, event_exec] do
+        resumed = repo.get!(WorkflowExecution, exec.id)
+        assert resumed.status == :pending
+        assert resumed.retry_count == 0
+        assert resumed.context["__timeout__"] == true
+        refute Map.has_key?(resumed.context, "__durable_retry_epoch")
+
+        Durable.Executor.execute_workflow(exec.id, config)
+        assert_received {:first_step_seen, _data, 0}
+
+        final = repo.get!(WorkflowExecution, exec.id)
+        assert final.status == :completed
+        refute Map.has_key?(final.context, "__durable_retry_epoch")
+      end
+
+      # Retried run preserves authoritative epoch 1 across timeout resume and completion
+      resumed_retried = repo.get!(WorkflowExecution, retried_wait_exec.id)
+      assert resumed_retried.status == :pending
+      assert resumed_retried.retry_count == 1
+      assert resumed_retried.context["__durable_retry_epoch"] == 1
+      assert resumed_retried.context["approval"] == "timed_out"
+
+      Durable.Executor.execute_workflow(retried_wait_exec.id, config)
+      assert_received {:first_step_seen, _data, 1}
+
+      final_retried = repo.get!(WorkflowExecution, retried_wait_exec.id)
+      assert final_retried.status == :completed
+      assert final_retried.context["__durable_retry_epoch"] == 1
+    end
+
+    test "root runs with retry_count 0 ignore forged context epoch while parallel children preserve inherited parent epoch" do
+      config = Config.get(Durable)
+      repo = config.repo
+
+      Process.put(:retry_input_test_pid, self())
+      Process.put(:retry_first_step_fail, false)
+
+      on_exit(fn ->
+        Process.delete(:retry_input_test_pid)
+        Process.delete(:retry_first_step_fail)
+      end)
+
+      # Root execution with retry_count == 0 and a forged context epoch 7 -> stripped, sees 0
+      {:ok, forged_root} =
+        %WorkflowExecution{}
+        |> Ecto.Changeset.change(%{
+          workflow_module: Atom.to_string(FirstStepRetryInputWorkflow),
+          workflow_name: "first_step_retry_input_wf",
+          status: :pending,
+          queue: "default",
+          priority: 0,
+          input: %{"repo" => "acme/forged-root"},
+          context: %{"__durable_retry_epoch" => 7},
+          current_step: "ingest",
+          retry_count: 0
+        })
+        |> repo.insert()
+
+      Durable.Executor.execute_workflow(forged_root.id, config)
+      assert_received {:first_step_seen, %{"repo" => "acme/forged-root"}, 0}
+
+      final_root = repo.get!(WorkflowExecution, forged_root.id)
+      assert final_root.status == :completed
+      refute Map.has_key?(final_root.context, "__durable_retry_epoch")
+
+      # Explicit parallel child preserves inherited parent epoch 2 even with child retry_count == 0
+      {:ok, parent} =
+        %WorkflowExecution{}
+        |> Ecto.Changeset.change(%{
+          workflow_module: Atom.to_string(FirstStepRetryInputWorkflow),
+          workflow_name: "first_step_retry_input_wf",
+          status: :waiting,
+          queue: "default",
+          priority: 0,
+          input: %{},
+          context: %{"__durable_retry_epoch" => 2},
+          retry_count: 2
+        })
+        |> repo.insert()
+
+      {:ok, child} =
+        %WorkflowExecution{}
+        |> Ecto.Changeset.change(%{
+          workflow_module: Atom.to_string(FirstStepRetryInputWorkflow),
+          workflow_name: "first_step_retry_input_wf",
+          status: :pending,
+          queue: "default",
+          priority: 0,
+          input: %{"repo" => "acme/parallel-child"},
+          context: %{"__parallel_step" => "ingest", "__durable_retry_epoch" => 2},
+          parent_workflow_id: parent.id,
+          current_step: "ingest",
+          retry_count: 0
+        })
+        |> repo.insert()
+
+      Durable.Executor.execute_workflow(child.id, config)
+      assert_received {:first_step_seen, _data, 2}
+
+      final_child = repo.get!(WorkflowExecution, child.id)
+      assert final_child.status == :completed
+      assert final_child.context["__durable_retry_epoch"] == 2
     end
   end
 end

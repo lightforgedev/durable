@@ -996,7 +996,7 @@ defmodule Durable.Executor do
     # are visible to the child step via get_context/1. This is a snapshot at
     # spawn time — concurrent siblings still can't see each other's writes,
     # which is intentional (avoids races across parallel branches).
-    parent_context = parent_exec.context || %{}
+    parent_context = put_authoritative_retry_epoch(parent_exec.context || %{}, parent_exec)
 
     attrs = %{
       workflow_module: parent_exec.workflow_module,
@@ -1380,16 +1380,33 @@ defmodule Durable.Executor do
        when is_integer(count) and count > 0,
        do: count
 
-  defp authoritative_retry_epoch(%WorkflowExecution{context: context}) when is_map(context) do
-    case Map.get(context, @retry_epoch_key) || Map.get(context, :__durable_retry_epoch) do
-      n when is_integer(n) and n > 0 -> n
-      _ -> nil
+  # Parallel child executions have their own `retry_count == 0` unless individually
+  # retried, and explicitly inherit the parent's authoritative retry epoch snapshot.
+  # Root runs (and non-parallel children) with `retry_count == 0` must never adopt
+  # an epoch from raw `context`.
+  defp authoritative_retry_epoch(%WorkflowExecution{
+         parent_workflow_id: parent_id,
+         context: context
+       })
+       when not is_nil(parent_id) and is_map(context) do
+    if parallel_child_context?(context) do
+      case Map.get(context, @retry_epoch_key) || Map.get(context, :__durable_retry_epoch) do
+        n when is_integer(n) and n > 0 -> n
+        _ -> nil
+      end
+    else
+      nil
     end
   end
 
   defp authoritative_retry_epoch(_), do: nil
 
-  defp put_authoritative_retry_epoch(map, execution) when is_map(map) do
+  defp parallel_child_context?(context) when is_map(context) do
+    is_binary(Map.get(context, "__parallel_step") || Map.get(context, :__parallel_step))
+  end
+
+  @doc false
+  def put_authoritative_retry_epoch(map, execution) when is_map(map) do
     cleaned = Map.drop(map, @retry_epoch_keys)
 
     case authoritative_retry_epoch(execution) do

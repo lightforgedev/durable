@@ -48,6 +48,8 @@ defmodule Durable.Wait do
 
   import Ecto.Query
 
+  @reserved_wait_names ["__durable_retry_epoch"]
+
   @doc """
   Injects wait functions into the calling module.
   """
@@ -221,6 +223,7 @@ defmodule Durable.Wait do
   """
   @spec wait_for_event(String.t(), keyword()) :: term()
   def wait_for_event(event_name, opts \\ []) do
+    validate_wait_name!(event_name)
     # Check if we're resuming with event data already in context
     # Context keys are atoms (converted from strings when restored from DB)
     context = Process.get(:durable_context, %{})
@@ -254,6 +257,7 @@ defmodule Durable.Wait do
   """
   @spec wait_for_any([String.t()], keyword()) :: {String.t(), term()}
   def wait_for_any(event_names, opts \\ []) when is_list(event_names) do
+    Enum.each(event_names, &validate_wait_name!/1)
     # Check if we're resuming with event data already in context
     # Context keys are atoms (converted from strings when restored from DB)
     context = Process.get(:durable_context, %{})
@@ -291,6 +295,7 @@ defmodule Durable.Wait do
   """
   @spec wait_for_all([String.t()], keyword()) :: map()
   def wait_for_all(event_names, opts \\ []) when is_list(event_names) do
+    Enum.each(event_names, &validate_wait_name!/1)
     # Check if we're resuming with all events already in context
     # Context keys are atoms (converted from strings when restored from DB)
     context = Process.get(:durable_context, %{})
@@ -341,6 +346,7 @@ defmodule Durable.Wait do
   """
   @spec wait_for_input(String.t(), keyword()) :: term()
   def wait_for_input(input_name, opts \\ []) do
+    validate_wait_name!(input_name)
     # Check if we're resuming with input data already in context
     # Context keys are atoms (converted from strings when restored from DB)
     context = Process.get(:durable_context, %{})
@@ -616,18 +622,22 @@ defmodule Durable.Wait do
   """
   @spec provide_input(String.t(), String.t(), map(), keyword()) :: :ok | {:error, term()}
   def provide_input(workflow_id, input_name, data, opts \\ []) do
-    config = get_config(opts)
-    # Sanitize at the API boundary so any tuples / PIDs / functions that
-    # leak in from controllers, LiveViews, or external callers can't crash
-    # JSONB persistence in PendingInput.response or workflow.context.
-    safe_data = Durable.Executor.sanitize_for_json(data)
+    if reserved_wait_name?(input_name) do
+      {:error, :reserved_wait_name}
+    else
+      config = get_config(opts)
+      # Sanitize at the API boundary so any tuples / PIDs / functions that
+      # leak in from controllers, LiveViews, or external callers can't crash
+      # JSONB persistence in PendingInput.response or workflow.context.
+      safe_data = Durable.Executor.sanitize_for_json(data)
 
-    with {:ok, pending} <- find_pending_input(config, workflow_id, input_name),
-         {:ok, completed} <- complete_pending_input(config, pending, safe_data),
-         {:ok, _} <-
-           Durable.Executor.resume_workflow(workflow_id, %{input_name => safe_data}, opts) do
-      DurablePubSub.broadcast_input(config, :input_provided, pending_input_to_map(completed))
-      :ok
+      with {:ok, pending} <- find_pending_input(config, workflow_id, input_name),
+           {:ok, completed} <- complete_pending_input(config, pending, safe_data),
+           {:ok, _} <-
+             Durable.Executor.resume_workflow(workflow_id, %{input_name => safe_data}, opts) do
+        DurablePubSub.broadcast_input(config, :input_provided, pending_input_to_map(completed))
+        :ok
+      end
     end
   end
 
@@ -649,49 +659,53 @@ defmodule Durable.Wait do
   """
   @spec send_event(String.t(), String.t(), map(), keyword()) :: :ok | {:error, term()}
   def send_event(workflow_id, event_name, payload, opts \\ []) do
-    config = get_config(opts)
-    # Sanitize at the API boundary — same rationale as provide_input/4.
-    safe_payload = Durable.Executor.sanitize_for_json(payload)
+    if reserved_wait_name?(event_name) do
+      {:error, :reserved_wait_name}
+    else
+      config = get_config(opts)
+      # Sanitize at the API boundary — same rationale as provide_input/4.
+      safe_payload = Durable.Executor.sanitize_for_json(payload)
 
-    with {:ok, pending_event} <- find_pending_event(config, workflow_id, event_name) do
-      # PendingEvent.payload is typed `:map`. Non-map payloads (e.g. an event
-      # sent with just a string identifier) get wrapped under "value" so the
-      # cast always succeeds. The wait group / resume context use the
-      # unwrapped payload so user code reading `received_events` sees the
-      # original shape it sent.
-      storable_payload =
-        if is_map(safe_payload), do: safe_payload, else: %{"value" => safe_payload}
+      with {:ok, pending_event} <- find_pending_event(config, workflow_id, event_name) do
+        # PendingEvent.payload is typed `:map`. Non-map payloads (e.g. an event
+        # sent with just a string identifier) get wrapped under "value" so the
+        # cast always succeeds. The wait group / resume context use the
+        # unwrapped payload so user code reading `received_events` sees the
+        # original shape it sent.
+        storable_payload =
+          if is_map(safe_payload), do: safe_payload, else: %{"value" => safe_payload}
 
-      multi =
-        build_send_event_multi(
-          workflow_id,
-          event_name,
-          pending_event,
-          storable_payload,
-          safe_payload
-        )
-
-      case Repo.transaction(config, multi) do
-        {:ok, %{resume: %WorkflowExecution{queue: queue, status: :pending}}} ->
-          # `resume_parent_in_multi/3` must remain inside the event transaction
-          # so receipt + resume are atomic. Wake only after that transaction
-          # commits: otherwise a poller can observe the old waiting row, while
-          # omitting this wake leaves event-driven workflows pending forever.
-          QueueManager.wake(config.name, queue)
-          :ok
-
-        {:ok, _} ->
-          :ok
-
-        {:error, stage, reason, _} ->
-          require Logger
-
-          Logger.error(
-            "[Durable] failed to atomically fulfill event + (optional wait_group) + resume: " <>
-              "stage=#{stage} reason=#{inspect(reason)} workflow=#{workflow_id} event=#{event_name}"
+        multi =
+          build_send_event_multi(
+            workflow_id,
+            event_name,
+            pending_event,
+            storable_payload,
+            safe_payload
           )
 
-          {:error, reason}
+        case Repo.transaction(config, multi) do
+          {:ok, %{resume: %WorkflowExecution{queue: queue, status: :pending}}} ->
+            # `resume_parent_in_multi/3` must remain inside the event transaction
+            # so receipt + resume are atomic. Wake only after that transaction
+            # commits: otherwise a poller can observe the old waiting row, while
+            # omitting this wake leaves event-driven workflows pending forever.
+            QueueManager.wake(config.name, queue)
+            :ok
+
+          {:ok, _} ->
+            :ok
+
+          {:error, stage, reason, _} ->
+            require Logger
+
+            Logger.error(
+              "[Durable] failed to atomically fulfill event + (optional wait_group) + resume: " <>
+                "stage=#{stage} reason=#{inspect(reason)} workflow=#{workflow_id} event=#{event_name}"
+            )
+
+            {:error, reason}
+        end
       end
     end
   end
@@ -892,6 +906,21 @@ defmodule Durable.Wait do
   # ============================================================================
   # Private Helpers
   # ============================================================================
+
+  defp validate_wait_name!(name) do
+    if reserved_wait_name?(name) do
+      raise ArgumentError, "reserved wait name: #{name}"
+    end
+
+    :ok
+  end
+
+  defp reserved_wait_name?(name) when is_binary(name), do: name in @reserved_wait_names
+
+  defp reserved_wait_name?(name) when is_atom(name),
+    do: Atom.to_string(name) in @reserved_wait_names
+
+  defp reserved_wait_name?(_), do: false
 
   defp get_config(opts) do
     durable_name = Keyword.get(opts, :durable, Durable)

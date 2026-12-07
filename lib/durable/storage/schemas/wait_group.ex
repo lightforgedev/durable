@@ -88,6 +88,11 @@ defmodule Durable.Storage.Schemas.WaitGroup do
     |> cast(attrs, @required_fields ++ @optional_fields)
     |> validate_required(@required_fields)
     |> validate_length(:event_names, min: 1)
+    |> validate_change(:event_names, fn :event_names, names ->
+      if "__durable_retry_epoch" in names,
+        do: [event_names: "contains reserved name __durable_retry_epoch"],
+        else: []
+    end)
     |> foreign_key_constraint(:workflow_id)
   end
 

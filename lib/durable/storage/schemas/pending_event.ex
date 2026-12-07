@@ -94,6 +94,7 @@ defmodule Durable.Storage.Schemas.PendingEvent do
     pending_event
     |> cast(attrs, @required_fields ++ @optional_fields)
     |> validate_required(@required_fields)
+    |> validate_exclusion(:event_name, ["__durable_retry_epoch"])
     |> foreign_key_constraint(:workflow_id)
   end
 
