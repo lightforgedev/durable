@@ -84,9 +84,13 @@ defmodule Durable.Executor.StepRunner do
     # On retry attempts (attempt > 1) we MERGE rather than overwrite so that
     # put_context/2 writes from the prior failed attempt remain visible to
     # the user step body — matching the cumulative-context contract that
-    # save_data_as_context/3 enforces between sequential steps.
-    prior_ctx = if attempt > 1, do: Process.get(:durable_context, %{}), else: %{}
-    Process.put(:durable_context, Map.merge(prior_ctx, data))
+    # save_data_as_context/3 enforces between sequential steps. Always retain
+    # engine-stamped `:__durable_retry_epoch` so `Durable.Context.get_context/2`
+    # sees the retry epoch even on `attempt == 1` of a retried first step.
+    existing_ctx = Process.get(:durable_context, %{})
+    retry_epoch = Map.take(existing_ctx, [:__durable_retry_epoch])
+    prior_ctx = if attempt > 1, do: existing_ctx, else: retry_epoch
+    Process.put(:durable_context, prior_ctx |> Map.merge(data) |> Map.merge(retry_epoch))
 
     # Create step execution record
     {:ok, step_exec} = create_step_execution(config, workflow_id, step, attempt)

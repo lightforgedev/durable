@@ -128,13 +128,7 @@ defmodule Durable.Executor do
         Context.cleanup()
         result
       else
-        # Pipeline model: start with workflow input or restored context
-        initial_data =
-          if execution.context != %{} do
-            atomize_keys(execution.context)
-          else
-            execution.input
-          end
+        initial_data = initial_workflow_data(execution)
 
         # Execute steps with pipeline data flow
         result = execute_steps(workflow_def.steps, execution, config, initial_data)
@@ -144,6 +138,22 @@ defmodule Durable.Executor do
 
         result
       end
+    end
+  end
+
+  # Pipeline model: start with workflow input or restored context.
+  # Ignore engine-stamped `__durable_retry_epoch` when checking whether a
+  # prior step saved context, so retrying a run that failed before saving
+  # context still hands the first step its original `execution.input`
+  # (while `Context.restore_context/3` keeps `:__durable_retry_epoch`
+  # available via `Durable.Context.get_context/2`).
+  defp initial_workflow_data(%{context: context, input: input}) do
+    user_context = Map.drop(context || %{}, ["__durable_retry_epoch", :__durable_retry_epoch])
+
+    if user_context != %{} do
+      atomize_keys(context)
+    else
+      input
     end
   end
 

@@ -81,6 +81,236 @@ defmodule Durable.RetryTest do
     execution = repo.get!(WorkflowExecution, execution.id)
     assert execution.status == :failed
   end
+
+  describe "Durable.retry/2 input and retry epoch preservation" do
+    test "a run that failed on step 1 before saving context receives execution.input and retry epoch 1" do
+      config = Config.get(Durable)
+      repo = config.repo
+
+      Process.put(:retry_input_test_pid, self())
+      Process.put(:retry_first_step_fail, false)
+
+      on_exit(fn ->
+        Process.delete(:retry_input_test_pid)
+        Process.delete(:retry_first_step_fail)
+      end)
+
+      input = %{"org" => "org-1", "repo" => "acme/api"}
+
+      {:ok, failed} =
+        %WorkflowExecution{}
+        |> Ecto.Changeset.change(%{
+          workflow_module: Atom.to_string(FirstStepRetryInputWorkflow),
+          workflow_name: "first_step_retry_input_wf",
+          status: :failed,
+          queue: "default",
+          priority: 0,
+          input: input,
+          context: %{},
+          current_step: "ingest",
+          error: %{"type" => "exit", "message" => "{:shutdown, :quit}"}
+        })
+        |> repo.insert()
+
+      seed_failed_attempt!(repo, failed.id, "ingest", 1)
+
+      assert {:ok, id} = Durable.retry(failed.id, inline: true)
+      assert id == failed.id
+
+      assert_received {:first_step_seen, seen_data, 1}
+      assert seen_data == input
+
+      reloaded = repo.get!(WorkflowExecution, failed.id)
+      assert reloaded.status == :completed
+      assert reloaded.retry_count == 1
+      assert reloaded.context["__durable_retry_epoch"] == 1
+      assert reloaded.context["seen_repo"] == "acme/api"
+    end
+
+    test "a run failed at step 1 with zero step rows still receives input and retry epoch 1" do
+      config = Config.get(Durable)
+      repo = config.repo
+
+      Process.put(:retry_input_test_pid, self())
+      Process.put(:retry_first_step_fail, false)
+
+      on_exit(fn ->
+        Process.delete(:retry_input_test_pid)
+        Process.delete(:retry_first_step_fail)
+      end)
+
+      input = %{"org" => "org-2", "repo" => "acme/zero-steps"}
+
+      {:ok, failed} =
+        %WorkflowExecution{}
+        |> Ecto.Changeset.change(%{
+          workflow_module: Atom.to_string(FirstStepRetryInputWorkflow),
+          workflow_name: "first_step_retry_input_wf",
+          status: :failed,
+          queue: "default",
+          priority: 0,
+          input: input,
+          context: %{},
+          current_step: "ingest",
+          error: %{"type" => "exit", "message" => "{:shutdown, :quit}"}
+        })
+        |> repo.insert()
+
+      assert {:ok, id} = Durable.retry(failed.id, inline: true)
+      assert id == failed.id
+
+      assert_received {:first_step_seen, seen_data, 1}
+      assert seen_data == input
+
+      reloaded = repo.get!(WorkflowExecution, failed.id)
+      assert reloaded.status == :completed
+      assert reloaded.retry_count == 1
+      assert reloaded.context["__durable_retry_epoch"] == 1
+    end
+
+    test "a run that saved context in step 1 and failed in step 2 restores saved context and epoch 1 without re-running step 1" do
+      config = Config.get(Durable)
+      repo = config.repo
+
+      Process.put(:retry_step2_test_pid, self())
+      Process.put(:retry_step1_runs, 0)
+      Process.put(:retry_step2_fail, true)
+
+      on_exit(fn ->
+        Process.delete(:retry_step2_test_pid)
+        Process.delete(:retry_step1_runs)
+        Process.delete(:retry_step2_fail)
+      end)
+
+      {:ok, failed} =
+        create_and_execute_workflow(SecondStepRetryContextWorkflow, %{"org" => "org-3"})
+
+      assert failed.status == :failed
+      assert failed.current_step == "publish"
+      assert failed.context["prepared"] == "from-step-1"
+      assert Process.get(:retry_step1_runs) == 1
+
+      Process.put(:retry_step2_fail, false)
+      assert {:ok, _} = Durable.retry(failed.id, inline: true)
+
+      assert Process.get(:retry_step1_runs) == 1
+      assert_received {:step2_seen, %{prepared: "from-step-1", org: "org-3"}, 1}
+
+      reloaded = repo.get!(WorkflowExecution, failed.id)
+      assert reloaded.status == :completed
+      assert reloaded.retry_count == 1
+      assert reloaded.context["__durable_retry_epoch"] == 1
+      assert reloaded.context["published"] == true
+    end
+
+    test "refused retries do not mutate context or retry epoch" do
+      config = Config.get(Durable)
+      repo = config.repo
+
+      Process.put(:retry_input_test_pid, self())
+      Process.put(:retry_first_step_fail, false)
+
+      on_exit(fn ->
+        Process.delete(:retry_input_test_pid)
+        Process.delete(:retry_first_step_fail)
+      end)
+
+      # 1. Completed run -> :not_failed
+      {:ok, completed} =
+        create_and_execute_workflow(FirstStepRetryInputWorkflow, %{"repo" => "acme/done"})
+
+      assert completed.status == :completed
+      assert Durable.retry(completed.id, inline: true) == {:error, :not_failed}
+
+      reloaded_completed = repo.get!(WorkflowExecution, completed.id)
+      assert reloaded_completed.retry_count == 0
+      refute Map.has_key?(reloaded_completed.context, "__durable_retry_epoch")
+
+      # 2. Failed run with nil current_step -> :no_failed_step
+      {:ok, no_step} =
+        %WorkflowExecution{}
+        |> Ecto.Changeset.change(%{
+          workflow_module: Atom.to_string(FirstStepRetryInputWorkflow),
+          workflow_name: "first_step_retry_input_wf",
+          status: :failed,
+          queue: "default",
+          priority: 0,
+          input: %{"repo" => "acme/none"},
+          context: %{},
+          current_step: nil,
+          error: %{"type" => "error", "message" => "no step"}
+        })
+        |> repo.insert()
+
+      assert Durable.retry(no_step.id, inline: true) == {:error, :no_failed_step}
+      reloaded_no_step = repo.get!(WorkflowExecution, no_step.id)
+      assert reloaded_no_step.context == %{}
+      assert reloaded_no_step.retry_count == 0
+
+      # 3. Failed run at retry limit -> :retry_limit_reached
+      {:ok, exhausted} =
+        %WorkflowExecution{}
+        |> Ecto.Changeset.change(%{
+          workflow_module: Atom.to_string(FirstStepRetryInputWorkflow),
+          workflow_name: "first_step_retry_input_wf",
+          status: :failed,
+          queue: "default",
+          priority: 0,
+          input: %{"repo" => "acme/exhausted"},
+          context: %{"__durable_retry_epoch" => 3},
+          current_step: "ingest",
+          retry_count: 3,
+          error: %{"type" => "error", "message" => "exhausted"}
+        })
+        |> repo.insert()
+
+      assert Durable.retry(exhausted.id, inline: true) == {:error, :retry_limit_reached}
+      reloaded_exhausted = repo.get!(WorkflowExecution, exhausted.id)
+      assert reloaded_exhausted.context == %{"__durable_retry_epoch" => 3}
+      assert reloaded_exhausted.retry_count == 3
+    end
+  end
+end
+
+defmodule FirstStepRetryInputWorkflow do
+  use Durable
+  use Durable.Helpers
+  use Durable.Context
+
+  workflow "first_step_retry_input_wf" do
+    step(:ingest, [retry: [max_attempts: 1]], fn data ->
+      if Process.get(:retry_first_step_fail, false) do
+        {:error, %{type: "exit", message: "{:shutdown, :quit}"}}
+      else
+        epoch = get_context(:__durable_retry_epoch, 0)
+        send(Process.get(:retry_input_test_pid), {:first_step_seen, data, epoch})
+        {:ok, assign(data, :seen_repo, data["repo"] || data[:repo])}
+      end
+    end)
+  end
+end
+
+defmodule SecondStepRetryContextWorkflow do
+  use Durable
+  use Durable.Helpers
+  use Durable.Context
+
+  workflow "second_step_retry_context_wf" do
+    step(:prepare, fn data ->
+      Process.put(:retry_step1_runs, Process.get(:retry_step1_runs, 0) + 1)
+      {:ok, assign(data, :prepared, "from-step-1")}
+    end)
+
+    step(:publish, [retry: [max_attempts: 1]], fn data ->
+      if Process.get(:retry_step2_fail, false) do
+        {:error, %{type: "exit", message: "{:shutdown, :quit}"}}
+      else
+        epoch = get_context(:__durable_retry_epoch, 0)
+        send(Process.get(:retry_step2_test_pid), {:step2_seen, data, epoch})
+        {:ok, assign(data, :published, true)}
+      end
+    end)
+  end
 end
 
 defmodule FlakyOnceWorkflow do
