@@ -288,7 +288,10 @@ defmodule Durable.Wait.TimeoutWorker do
             {:error, :workflow_not_found}
 
           %WorkflowExecution{status: :waiting} = exec ->
-            new_context = Map.merge(exec.context || %{}, safe_resume)
+            new_context =
+              (exec.context || %{})
+              |> Map.merge(safe_resume)
+              |> Executor.put_authoritative_retry_epoch(exec)
 
             exec
             |> Ecto.Changeset.change(
@@ -326,7 +329,10 @@ defmodule Durable.Wait.TimeoutWorker do
             {:error, :workflow_not_found}
 
           %WorkflowExecution{status: :waiting} = exec ->
-            new_context = Map.merge(exec.context || %{}, safe_resume)
+            new_context =
+              (exec.context || %{})
+              |> Map.merge(safe_resume)
+              |> Executor.put_authoritative_retry_epoch(exec)
 
             exec
             |> Ecto.Changeset.change(
@@ -508,7 +514,10 @@ defmodule Durable.Wait.TimeoutWorker do
             {:error, :workflow_not_found}
 
           %WorkflowExecution{status: :waiting} = exec ->
-            new_context = Map.merge(exec.context || %{}, safe_resume)
+            new_context =
+              (exec.context || %{})
+              |> Map.merge(safe_resume)
+              |> Executor.put_authoritative_retry_epoch(exec)
 
             exec
             |> Ecto.Changeset.change(

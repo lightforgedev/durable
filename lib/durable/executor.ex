@@ -29,6 +29,8 @@ defmodule Durable.Executor do
   require Logger
 
   @max_manual_retries 3
+  @retry_epoch_key "__durable_retry_epoch"
+  @retry_epoch_keys [@retry_epoch_key, :__durable_retry_epoch]
 
   @doc """
   Starts a new workflow execution.
@@ -115,8 +117,9 @@ defmodule Durable.Executor do
          {:ok, execution} <- mark_running(config, execution, lock_token) do
       # Restore the persisted context as well as the original input. A resumed
       # workflow must retain completed-step results and any context written
-      # before it suspended.
-      Context.restore_context(execution.context, execution.input, execution.id)
+      # before it suspended, with the engine retry epoch authoritative.
+      restored_context = put_authoritative_retry_epoch(execution.context || %{}, execution)
+      Context.restore_context(restored_context, execution.input, execution.id)
 
       # Check if this is a single-step parallel child execution
       parallel_step_flag =
@@ -128,13 +131,7 @@ defmodule Durable.Executor do
         Context.cleanup()
         result
       else
-        # Pipeline model: start with workflow input or restored context
-        initial_data =
-          if execution.context != %{} do
-            atomize_keys(execution.context)
-          else
-            execution.input
-          end
+        initial_data = initial_workflow_data(execution)
 
         # Execute steps with pipeline data flow
         result = execute_steps(workflow_def.steps, execution, config, initial_data)
@@ -144,6 +141,24 @@ defmodule Durable.Executor do
 
         result
       end
+    end
+  end
+
+  # Pipeline model: start with workflow input or restored context.
+  # Ignore engine-stamped `__durable_retry_epoch` when checking whether a
+  # prior step saved context, so retrying a run that failed before saving
+  # context still hands the first step its original `execution.input`
+  # (while `Context.restore_context/3` keeps `:__durable_retry_epoch`
+  # available via `Durable.Context.get_context/2`).
+  defp initial_workflow_data(%WorkflowExecution{context: context, input: input} = execution) do
+    user_context = Map.drop(context || %{}, @retry_epoch_keys)
+
+    if user_context != %{} do
+      context
+      |> put_authoritative_retry_epoch(execution)
+      |> atomize_keys()
+    else
+      Map.drop(input || %{}, @retry_epoch_keys)
     end
   end
 
@@ -173,7 +188,10 @@ defmodule Durable.Executor do
 
     with {:ok, execution} <- load_execution(config, workflow_id),
          true <- execution.status == :waiting || {:error, :not_waiting},
-         new_context = Map.merge(execution.context || %{}, safe_additional),
+         new_context =
+           (execution.context || %{})
+           |> Map.merge(safe_additional)
+           |> put_authoritative_retry_epoch(execution),
          {:ok, execution} <-
            execution
            |> Ecto.Changeset.change(
@@ -316,7 +334,10 @@ defmodule Durable.Executor do
     # to fence attempt-scoped external work (for example, an agent-session
     # completion event). Without it, a resumed workflow can consume the
     # failed attempt's terminal event again before the failed step runs.
-    context = Map.put(execution.context || %{}, "__durable_retry_epoch", retry_epoch)
+    context =
+      (execution.context || %{})
+      |> Map.drop(@retry_epoch_keys)
+      |> Map.put(@retry_epoch_key, retry_epoch)
 
     execution
     |> Ecto.Changeset.change(
@@ -975,7 +996,7 @@ defmodule Durable.Executor do
     # are visible to the child step via get_context/1. This is a snapshot at
     # spawn time — concurrent siblings still can't see each other's writes,
     # which is intentional (avoids races across parallel branches).
-    parent_context = parent_exec.context || %{}
+    parent_context = put_authoritative_retry_epoch(parent_exec.context || %{}, parent_exec)
 
     attrs = %{
       workflow_module: parent_exec.workflow_module,
@@ -1346,10 +1367,67 @@ defmodule Durable.Executor do
       |> Map.merge(data)
       |> sanitize_for_json()
       |> drop_consumed_sleep_marker(execution.current_step)
+      |> put_authoritative_retry_epoch(execution)
+
+    sync_process_retry_epoch(execution)
 
     execution
     |> Ecto.Changeset.change(context: merged)
     |> Repo.update(config)
+  end
+
+  defp authoritative_retry_epoch(%WorkflowExecution{retry_count: count})
+       when is_integer(count) and count > 0,
+       do: count
+
+  # Parallel child executions have their own `retry_count == 0` unless individually
+  # retried, and explicitly inherit the parent's authoritative retry epoch snapshot.
+  # Root runs (and non-parallel children) with `retry_count == 0` must never adopt
+  # an epoch from raw `context`.
+  defp authoritative_retry_epoch(%WorkflowExecution{
+         parent_workflow_id: parent_id,
+         context: context
+       })
+       when not is_nil(parent_id) and is_map(context) do
+    if parallel_child_context?(context) do
+      case Map.get(context, @retry_epoch_key) || Map.get(context, :__durable_retry_epoch) do
+        n when is_integer(n) and n > 0 -> n
+        _ -> nil
+      end
+    else
+      nil
+    end
+  end
+
+  defp authoritative_retry_epoch(_), do: nil
+
+  defp parallel_child_context?(context) when is_map(context) do
+    is_binary(Map.get(context, "__parallel_step") || Map.get(context, :__parallel_step))
+  end
+
+  @doc false
+  def put_authoritative_retry_epoch(map, execution) when is_map(map) do
+    cleaned = Map.drop(map, @retry_epoch_keys)
+
+    case authoritative_retry_epoch(execution) do
+      nil -> cleaned
+      epoch -> Map.put(cleaned, @retry_epoch_key, epoch)
+    end
+  end
+
+  defp sync_process_retry_epoch(execution) do
+    ctx =
+      Process.get(:durable_context, %{})
+      |> Map.drop(@retry_epoch_keys)
+
+    updated =
+      case authoritative_retry_epoch(execution) do
+        nil -> ctx
+        epoch -> Map.put(ctx, :__durable_retry_epoch, epoch)
+      end
+
+    Process.put(:durable_context, updated)
+    :ok
   end
 
   # The SleepWaker stamps `__sleep_satisfied__ => <step_name>` into context so
@@ -1400,7 +1478,10 @@ defmodule Durable.Executor do
     # Sanitize before persisting — the final step may return data containing
     # raw tuples (e.g., child executions in a parallel block complete with
     # {:ok, value} that gets unwrapped but sometimes leaks through).
-    safe_final = sanitize_for_json(final_data)
+    safe_final =
+      final_data
+      |> sanitize_for_json()
+      |> put_authoritative_retry_epoch(execution)
 
     {:ok, execution} =
       execution
@@ -1426,7 +1507,12 @@ defmodule Durable.Executor do
     # leaves with their inspect/1 string. If save STILL fails we fall back to
     # a minimal diagnostic error so the workflow is never left as a zombie.
     safe_error = sanitize_for_json(error)
-    safe_context = execution.context |> current_context_or_existing() |> sanitize_for_json()
+
+    safe_context =
+      execution.context
+      |> current_context_or_existing()
+      |> sanitize_for_json()
+      |> put_authoritative_retry_epoch(execution)
 
     result =
       try do
@@ -1621,7 +1707,10 @@ defmodule Durable.Executor do
         {:error, :workflow_not_found}
 
       %WorkflowExecution{status: :waiting} = exec ->
-        new_context = Map.merge(exec.context || %{}, safe_context)
+        new_context =
+          (exec.context || %{})
+          |> Map.merge(safe_context)
+          |> put_authoritative_retry_epoch(exec)
 
         exec
         |> Ecto.Changeset.change(
@@ -1696,7 +1785,10 @@ defmodule Durable.Executor do
             {:error, :parent_not_found}
 
           %WorkflowExecution{status: :waiting} = exec ->
-            new_context = Map.merge(exec.context || %{}, safe_context)
+            new_context =
+              (exec.context || %{})
+              |> Map.merge(safe_context)
+              |> put_authoritative_retry_epoch(exec)
 
             exec
             |> Ecto.Changeset.change(
