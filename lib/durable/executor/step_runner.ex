@@ -89,8 +89,16 @@ defmodule Durable.Executor.StepRunner do
     # sees the retry epoch even on `attempt == 1` of a retried first step.
     existing_ctx = Process.get(:durable_context, %{})
     retry_epoch = Map.take(existing_ctx, [:__durable_retry_epoch])
-    prior_ctx = if attempt > 1, do: existing_ctx, else: retry_epoch
-    Process.put(:durable_context, prior_ctx |> Map.merge(data) |> Map.merge(retry_epoch))
+    cleaned_data = Map.drop(data, [:__durable_retry_epoch, "__durable_retry_epoch"])
+
+    prior_ctx =
+      if attempt > 1 do
+        Map.drop(existing_ctx, ["__durable_retry_epoch"])
+      else
+        retry_epoch
+      end
+
+    Process.put(:durable_context, prior_ctx |> Map.merge(cleaned_data) |> Map.merge(retry_epoch))
 
     # Create step execution record
     {:ok, step_exec} = create_step_execution(config, workflow_id, step, attempt)

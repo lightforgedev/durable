@@ -269,6 +269,119 @@ defmodule Durable.RetryTest do
       assert reloaded_exhausted.context == %{"__durable_retry_epoch" => 3}
       assert reloaded_exhausted.retry_count == 3
     end
+
+    test "authoritative retry epoch survives checkpoint persistence when step data returns atom or string reserved keys" do
+      config = Config.get(Durable)
+      repo = config.repo
+
+      Process.put(:retry_epoch_persist_test_pid, self())
+      Process.put(:retry_epoch_persist_repo, repo)
+
+      on_exit(fn ->
+        Process.delete(:retry_epoch_persist_test_pid)
+        Process.delete(:retry_epoch_persist_repo)
+      end)
+
+      for {label, forged_payload} <- [
+            {"atom_key", %{__durable_retry_epoch: 0, step1_done: true}},
+            {"string_key", %{"__durable_retry_epoch" => 0, "step1_done" => true}},
+            {"mixed_keys",
+             %{
+               :__durable_retry_epoch => 0,
+               "__durable_retry_epoch" => 99,
+               "step1_done" => true
+             }}
+          ] do
+        Process.put(:retry_epoch_forged_payload, forged_payload)
+
+        {:ok, failed} =
+          %WorkflowExecution{}
+          |> Ecto.Changeset.change(%{
+            workflow_module: Atom.to_string(EpochOverwriteAttemptWorkflow),
+            workflow_name: "epoch_overwrite_attempt_wf",
+            status: :failed,
+            queue: "default",
+            priority: 0,
+            input: %{"label" => label, "__durable_retry_epoch" => 77},
+            context: %{},
+            current_step: "step1",
+            error: %{"type" => "exit", "message" => "{:shutdown, :quit}"}
+          })
+          |> repo.insert()
+
+        seed_failed_attempt!(repo, failed.id, "step1", 1)
+
+        assert {:ok, _} = Durable.retry(failed.id, inline: true)
+
+        assert_received {:step1_input_and_epoch, step1_input, 1}
+        assert step1_input == %{"label" => label}
+
+        # Mid-run persisted checkpoint right after step1 saved context must still hold epoch 1
+        assert_received {:step2_saw, 1, persisted_after_step1}
+        assert persisted_after_step1["__durable_retry_epoch"] == 1
+        assert persisted_after_step1["step1_done"] == true
+        refute Map.has_key?(persisted_after_step1, :__durable_retry_epoch)
+
+        # Final persisted checkpoint after step2 completes must also hold authoritative epoch 1
+        reloaded = repo.get!(WorkflowExecution, failed.id)
+        assert reloaded.status == :completed
+        assert reloaded.retry_count == 1
+        assert reloaded.context["__durable_retry_epoch"] == 1
+        assert reloaded.context["step1_done"] == true
+        assert reloaded.context["step2_done"] == true
+        refute Map.has_key?(reloaded.context, :__durable_retry_epoch)
+      end
+
+      # Non-retried run (retry_count == 0) strips user-forged reserved keys at input and checkpoint
+      Process.put(:retry_epoch_forged_payload, %{
+        :__durable_retry_epoch => 42,
+        "__durable_retry_epoch" => 42,
+        "step1_done" => true
+      })
+
+      {:ok, fresh} =
+        create_and_execute_workflow(EpochOverwriteAttemptWorkflow, %{
+          "label" => "fresh",
+          "__durable_retry_epoch" => 42
+        })
+
+      assert_received {:step1_input_and_epoch, %{"label" => "fresh"}, 0}
+      assert_received {:step2_saw, 0, fresh_mid_checkpoint}
+      refute Map.has_key?(fresh_mid_checkpoint, "__durable_retry_epoch")
+
+      reloaded_fresh = repo.get!(WorkflowExecution, fresh.id)
+      assert reloaded_fresh.status == :completed
+      assert reloaded_fresh.retry_count == 0
+      refute Map.has_key?(reloaded_fresh.context, "__durable_retry_epoch")
+    end
+  end
+end
+
+defmodule EpochOverwriteAttemptWorkflow do
+  use Durable
+  use Durable.Helpers
+  use Durable.Context
+
+  alias Durable.Storage.Schemas.WorkflowExecution
+
+  workflow "epoch_overwrite_attempt_wf" do
+    step(:step1, [retry: [max_attempts: 1]], fn data ->
+      epoch = get_context(:__durable_retry_epoch, 0)
+      send(Process.get(:retry_epoch_persist_test_pid), {:step1_input_and_epoch, data, epoch})
+
+      # Attempt to overwrite the reserved key via both put_context and returned step data
+      put_context(:__durable_retry_epoch, 0)
+      {:ok, Process.get(:retry_epoch_forged_payload)}
+    end)
+
+    step(:step2, [retry: [max_attempts: 1]], fn _data ->
+      epoch = get_context(:__durable_retry_epoch, 0)
+      repo = Process.get(:retry_epoch_persist_repo)
+      persisted = repo.get!(WorkflowExecution, workflow_id()).context
+      send(Process.get(:retry_epoch_persist_test_pid), {:step2_saw, epoch, persisted})
+
+      {:ok, %{:__durable_retry_epoch => 0, "__durable_retry_epoch" => 0, "step2_done" => true}}
+    end)
   end
 end
 
