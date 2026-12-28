@@ -129,49 +129,42 @@ defmodule Durable.Wait.TimeoutWorker do
         # to :pending in a single transaction. Before this change, a crash
         # between the two updates left the input as :timeout but the workflow
         # stuck in :waiting forever (Bug M-2).
-        result =
-          atomic_resume_after_timeout(
-            config,
-            PendingInput.timeout_changeset(pending_input),
-            pending_input.workflow_id,
-            resume_data
-          )
-
-        case result do
-          {:ok, _} ->
-            Logger.info(
-              "Timeout handled for pending input #{pending_input.input_name} " <>
-                "in workflow #{pending_input.workflow_id} (resume)"
-            )
-
-          {:error, stage, reason, _changes} ->
-            Logger.error(
-              "Failed input timeout transaction for #{pending_input.workflow_id}: " <>
-                "#{stage} → #{inspect(reason)}"
-            )
-        end
+        pending_input
+        |> atomic_claim_and_resume_input_timeout(config, resume_data)
+        |> log_input_timeout(pending_input, "resume")
 
       :fail ->
         # Mark input :timeout then cancel — same Multi pattern.
-        case atomic_cancel_after_timeout(
-               config,
-               PendingInput.timeout_changeset(pending_input),
-               pending_input.workflow_id,
-               "Timeout waiting for input: #{pending_input.input_name}"
-             ) do
-          {:ok, _} ->
-            Logger.info(
-              "Timeout handled for pending input #{pending_input.input_name} " <>
-                "in workflow #{pending_input.workflow_id} (fail)"
-            )
-
-          {:error, stage, reason, _changes} ->
-            Logger.error(
-              "Failed input timeout transaction for #{pending_input.workflow_id}: " <>
-                "#{stage} → #{inspect(reason)}"
-            )
-        end
+        pending_input
+        |> atomic_claim_and_cancel_input_timeout(
+          config,
+          "Timeout waiting for input: #{pending_input.input_name}"
+        )
+        |> log_input_timeout(pending_input, "fail")
     end
+  end
+
+  defp log_input_timeout({:ok, _}, pending_input, outcome) do
+    Logger.info(
+      "Timeout handled for pending input #{pending_input.input_name} " <>
+        "in workflow #{pending_input.workflow_id} (#{outcome})"
+    )
+  end
+
+  # The input was answered, cancelled or timed out by someone else after this
+  # sweep read it: its outcome stands and nothing is written.
+  defp log_input_timeout({:error, :pending, :not_found, _}, pending_input, _outcome) do
+    Logger.debug(
+      "Pending input #{pending_input.input_name} in workflow " <>
+        "#{pending_input.workflow_id} was settled before its timeout; left as is"
+    )
+  end
+
+  defp log_input_timeout({:error, stage, reason, _changes}, pending_input, _outcome) do
+    Logger.error(
+      "Failed input timeout transaction for #{pending_input.workflow_id}: " <>
+        "#{stage} → #{inspect(reason)}"
+    )
   end
 
   defp process_timed_out_events(config, now) do
@@ -276,35 +269,93 @@ defmodule Durable.Wait.TimeoutWorker do
 
   defp maybe_cancel_timed_out_child(_config, _event_name), do: :ok
 
-  defp atomic_resume_after_timeout(config, pending_changeset, workflow_id, resume_data) do
+  # Atomically claim the pending input as :timeout and flip the run back to
+  # :pending with the timeout value merged into its context. The claim is
+  # `pending -> timeout` on the row itself: an input that was answered, cancelled
+  # or timed out after this sweep read it is not claimed, and nothing else is
+  # written. Input first, then the run: the order `Wait.provide_input/4` locks in.
+  defp atomic_claim_and_resume_input_timeout(pending_input, config, resume_data) do
     safe_resume = Executor.sanitize_for_json(resume_data)
 
+    claim_input_timeout_and_write_run(config, pending_input, fn exec ->
+      Ecto.Changeset.change(exec,
+        context: Map.merge(exec.context || %{}, safe_resume),
+        status: :pending,
+        locked_by: nil,
+        locked_at: nil
+      )
+    end)
+  end
+
+  defp atomic_claim_and_cancel_input_timeout(pending_input, config, reason) do
+    claim_input_timeout_and_write_run(config, pending_input, fn exec ->
+      exec
+      |> WorkflowExecution.status_changeset(:cancelled, %{
+        error: %{"type" => "timeout", "message" => reason},
+        completed_at: DateTime.utc_now()
+      })
+      |> Ecto.Changeset.change(locked_by: nil, locked_at: nil)
+    end)
+  end
+
+  defp claim_input_timeout_and_write_run(config, pending_input, build_changeset) do
     multi =
       Ecto.Multi.new()
-      |> Ecto.Multi.update(:pending, pending_changeset)
+      |> Ecto.Multi.run(:pending, fn repo, _changes ->
+        claim_pending_input_timeout(repo, pending_input)
+      end)
       |> Ecto.Multi.run(:workflow, fn repo, _changes ->
-        case repo.get(WorkflowExecution, workflow_id) do
-          nil ->
-            {:error, :workflow_not_found}
-
-          %WorkflowExecution{status: :waiting} = exec ->
-            new_context = Map.merge(exec.context || %{}, safe_resume)
-
-            exec
-            |> Ecto.Changeset.change(
-              context: new_context,
-              status: :pending,
-              locked_by: nil,
-              locked_at: nil
-            )
-            |> repo.update()
-
-          %WorkflowExecution{status: status} ->
-            {:ok, %{status: status, no_op: true}}
-        end
+        write_run_if_waiting_on(repo, pending_input, build_changeset)
       end)
 
     Repo.transaction(config, multi)
+  end
+
+  defp claim_pending_input_timeout(repo, pending_input) do
+    now = DateTime.utc_now()
+    query = from(p in PendingInput, where: p.id == ^pending_input.id and p.status == :pending)
+
+    case repo.update_all(query, set: [status: :timeout, completed_at: now, updated_at: now]) do
+      {1, _} -> {:ok, pending_input}
+      {0, _} -> {:error, :not_found}
+    end
+  end
+
+  # The run is written only if it is still waiting, and still in the step this
+  # input was asked in. A run that moved on (answered, cancelled, finished, or
+  # parked at a later wait) is left as it is. The row is locked and the update
+  # is a compare-and-set on `:waiting`.
+  defp write_run_if_waiting_on(repo, pending_input, build_changeset) do
+    query =
+      from(w in WorkflowExecution, where: w.id == ^pending_input.workflow_id, lock: "FOR UPDATE")
+
+    case repo.one(query) do
+      nil ->
+        {:error, :workflow_not_found}
+
+      %WorkflowExecution{status: :waiting, current_step: step} = exec
+      when step == pending_input.step_name ->
+        compare_and_set_run(repo, exec, build_changeset)
+
+      %WorkflowExecution{status: status} ->
+        {:ok, %{status: status, no_op: true}}
+    end
+  end
+
+  defp compare_and_set_run(repo, exec, build_changeset) do
+    changeset = build_changeset.(exec)
+    guarded = %{changeset | filters: Map.put(changeset.filters, :status, :waiting)}
+
+    case repo.update(guarded, stale_error_field: :status) do
+      {:error, %Ecto.Changeset{errors: errors}} = error -> stale_or_error(errors, error)
+      result -> result
+    end
+  end
+
+  defp stale_or_error(errors, error) do
+    if match?({_, [stale: true]}, errors[:status]),
+      do: {:ok, %{status: :moved_on, no_op: true}},
+      else: error
   end
 
   # Atomically claim the pending event as :timeout and flip the
@@ -390,29 +441,6 @@ defmodule Durable.Wait.TimeoutWorker do
       {1, _} -> {:ok, pending_event}
       {0, _} -> {:error, :not_found}
     end
-  end
-
-  defp atomic_cancel_after_timeout(config, pending_changeset, workflow_id, reason) do
-    multi =
-      Ecto.Multi.new()
-      |> Ecto.Multi.update(:pending, pending_changeset)
-      |> Ecto.Multi.run(:workflow, fn repo, _changes ->
-        case repo.get(WorkflowExecution, workflow_id) do
-          nil ->
-            {:error, :workflow_not_found}
-
-          %WorkflowExecution{} = exec ->
-            exec
-            |> WorkflowExecution.status_changeset(:cancelled, %{
-              error: %{"type" => "timeout", "message" => reason},
-              completed_at: DateTime.utc_now()
-            })
-            |> Ecto.Changeset.change(locked_by: nil, locked_at: nil)
-            |> repo.update()
-        end
-      end)
-
-    Repo.transaction(config, multi)
   end
 
   defp process_timed_out_wait_groups(config, now) do

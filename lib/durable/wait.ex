@@ -622,12 +622,75 @@ defmodule Durable.Wait do
     # JSONB persistence in PendingInput.response or workflow.context.
     safe_data = Durable.Executor.sanitize_for_json(data)
 
-    with {:ok, pending} <- find_pending_input(config, workflow_id, input_name),
-         {:ok, completed} <- complete_pending_input(config, pending, safe_data),
-         {:ok, _} <-
-           Durable.Executor.resume_workflow(workflow_id, %{input_name => safe_data}, opts) do
+    with {:ok, completed, resumed} <-
+           answer_and_resume(config, workflow_id, input_name, safe_data) do
+      # After the commit: a poller woken inside the transaction could look
+      # before the run is visible as pending, and miss it.
+      Durable.Executor.finish_resume(config.name, config, resumed, opts)
       DurablePubSub.broadcast_input(config, :input_provided, pending_input_to_map(completed))
       :ok
+    end
+  end
+
+  # One transaction: an answer used up without the resume would leave the input
+  # `:completed` and the run `:waiting` for good, and two callers could both
+  # pass the check and both write. The pending input is locked first, then the
+  # run, then the answer and the resume are written; the run moves out of
+  # `:waiting` only by a compare-and-set. Whoever gets the locks second finds
+  # the input already taken (`{:error, :not_found}`) or the run moved on
+  # (`{:error, :not_waiting}`), and writes nothing: the transaction rolls back,
+  # so the input stays pending.
+  #
+  # The input is locked before the run because the timeout sweep writes in that
+  # order (the input, then the run): taking them the other way round would let
+  # an answer and a timeout deadlock.
+  defp answer_and_resume(config, workflow_id, input_name, safe_data) do
+    result =
+      Repo.transaction(config, fn ->
+        with {:ok, pending} <- lock_pending_input(config, workflow_id, input_name),
+             :ok <- lock_execution(config, workflow_id),
+             {:ok, completed} <- complete_pending_input(config, pending, safe_data),
+             {:ok, resumed} <-
+               Durable.Executor.resume_waiting(config, workflow_id, %{input_name => safe_data}) do
+          {completed, resumed}
+        else
+          {:error, reason} -> config.repo.rollback(reason)
+        end
+      end)
+
+    case result do
+      {:ok, {completed, resumed}} -> {:ok, completed, resumed}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp lock_pending_input(config, workflow_id, input_name) do
+    query =
+      from(p in PendingInput,
+        where:
+          p.workflow_id == ^workflow_id and
+            p.input_name == ^input_name and
+            p.status == :pending,
+        lock: "FOR UPDATE"
+      )
+
+    case Repo.one(config, query) do
+      nil -> {:error, :not_found}
+      pending -> {:ok, pending}
+    end
+  end
+
+  defp lock_execution(config, workflow_id) do
+    query =
+      from(w in WorkflowExecution,
+        where: w.id == ^workflow_id,
+        lock: "FOR UPDATE",
+        select: w.id
+      )
+
+    case Repo.one(config, query) do
+      nil -> {:error, :not_found}
+      _id -> :ok
     end
   end
 
@@ -896,21 +959,6 @@ defmodule Durable.Wait do
   defp get_config(opts) do
     durable_name = Keyword.get(opts, :durable, Durable)
     Config.get(durable_name)
-  end
-
-  defp find_pending_input(config, workflow_id, input_name) do
-    query =
-      from(p in PendingInput,
-        where:
-          p.workflow_id == ^workflow_id and
-            p.input_name == ^input_name and
-            p.status == :pending
-      )
-
-    case Repo.one(config, query) do
-      nil -> {:error, :not_found}
-      pending -> {:ok, pending}
-    end
   end
 
   defp find_pending_event(config, workflow_id, event_name) do

@@ -166,32 +166,67 @@ defmodule Durable.Executor do
   def resume_workflow(workflow_id, additional_context \\ %{}, opts \\ []) do
     durable_name = Keyword.get(opts, :durable, Durable)
     config = Config.get(durable_name)
-    # Sanitize at the API boundary — callers (provide_input, send_event,
-    # timeout workers) supply maps that can carry arbitrary user terms.
-    safe_additional = sanitize_for_json(additional_context)
 
-    with {:ok, execution} <- load_execution(config, workflow_id),
-         true <- execution.status == :waiting || {:error, :not_waiting},
-         new_context = Map.merge(execution.context || %{}, safe_additional),
-         {:ok, execution} <-
-           execution
-           |> Ecto.Changeset.change(
-             context: new_context,
-             status: :pending,
-             scheduled_at: nil,
-             locked_by: nil,
-             locked_at: nil
-           )
-           |> Repo.update(config) do
-      if Keyword.get(opts, :inline, false) do
-        execute_workflow(workflow_id, config)
-      else
-        QueueManager.wake(durable_name, execution.queue)
-      end
-
+    # `resume_waiting/3` sanitizes: callers (provide_input, send_event, timeout
+    # workers) supply maps that can carry arbitrary user terms.
+    with {:ok, execution} <- resume_waiting(config, workflow_id, additional_context) do
+      finish_resume(durable_name, config, execution, opts)
       {:ok, workflow_id}
     end
   end
+
+  # Moves a `:waiting` run to `:pending` with `additional_context` merged in,
+  # and nothing else: no wake, no inline execution. The write is a
+  # compare-and-set on `:waiting`, so a run a cancel, a timeout or another
+  # resume moved on in the meantime is never overwritten with stale state
+  # (`{:error, :not_waiting}`). `provide_input/4` calls this inside its
+  # transaction, with the run's row locked, and wakes after the commit.
+  @doc false
+  @spec resume_waiting(Config.t(), String.t(), map()) ::
+          {:ok, WorkflowExecution.t()} | {:error, term()}
+  def resume_waiting(config, workflow_id, additional_context) do
+    safe_additional = sanitize_for_json(additional_context)
+
+    with {:ok, execution} <- load_execution(config, workflow_id),
+         true <- execution.status == :waiting || {:error, :not_waiting} do
+      execution
+      |> Ecto.Changeset.change(
+        context: Map.merge(execution.context || %{}, safe_additional),
+        status: :pending,
+        scheduled_at: nil,
+        locked_by: nil,
+        locked_at: nil
+      )
+      |> compare_and_set(:waiting)
+      |> Repo.update(config, stale_error_field: :status)
+      |> superseded_to_not_waiting()
+    end
+  end
+
+  defp superseded_to_not_waiting({:error, %Ecto.Changeset{errors: errors} = failed}) do
+    if match?({_, [stale: true]}, errors[:status]),
+      do: {:error, :not_waiting},
+      else: {:error, failed}
+  end
+
+  defp superseded_to_not_waiting(result), do: result
+
+  # What follows a resume that has committed: run the job here, or tell the
+  # queue there is work.
+  @doc false
+  @spec finish_resume(atom(), Config.t(), WorkflowExecution.t(), keyword()) :: :ok
+  def finish_resume(durable_name, config, execution, opts) do
+    if Keyword.get(opts, :inline, false) do
+      execute_workflow(execution.id, config)
+    else
+      QueueManager.wake(durable_name, execution.queue)
+    end
+
+    :ok
+  end
+
+  defp compare_and_set(changeset, expected_status),
+    do: %{changeset | filters: Map.put(changeset.filters, :status, expected_status)}
 
   @doc """
   Retries a failed workflow from its failed step.
