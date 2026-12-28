@@ -14,11 +14,13 @@ defmodule Durable.Integration.AtomicInputTest do
   @moduletag :capture_log
   @moduletag timeout: 60_000
 
+  import Durable.DataCase, only: [assert_eventually: 3]
   import Ecto.Query
 
   alias Durable.Config
   alias Durable.Executor
   alias Durable.Storage.Schemas.{PendingInput, StepExecution, WorkflowExecution}
+  alias Durable.Wait.TimeoutWorker
   alias Ecto.Adapters.SQL.Sandbox
 
   @repo Durable.TestRepo
@@ -53,6 +55,30 @@ defmodule Durable.Integration.AtomicInputTest do
     end
   end
 
+  # The same two waits, the first of which fails the run on timeout.
+  defmodule FailsOnTimeout do
+    use Durable
+    use Durable.Wait
+
+    workflow "atomic_input_fails_on_timeout" do
+      step(:first, fn data ->
+        got =
+          wait_for_input("first",
+            timeout: 3_600_000,
+            on_timeout: :fail,
+            timeout_value: "timed out"
+          )
+
+        {:ok, Map.put(data, "first", got)}
+      end)
+
+      step(:second, fn data ->
+        got = wait_for_input("second", timeout: 3_600_000, timeout_value: "timed out")
+        {:ok, Map.put(data, "second", got)}
+      end)
+    end
+  end
+
   setup do
     start_supervised!({Durable, repo: @repo, queue_enabled: false, pubsub: :start})
     truncate!()
@@ -69,6 +95,12 @@ defmodule Durable.Integration.AtomicInputTest do
       )
 
       @repo.query!("DROP FUNCTION IF EXISTS durable.refuse_resume_atomic_input()")
+
+      @repo.query!(
+        "DROP TRIGGER IF EXISTS hold_resume_atomic_input ON durable.workflow_executions"
+      )
+
+      @repo.query!("DROP FUNCTION IF EXISTS durable.hold_resume_atomic_input()")
     end)
   end
 
@@ -273,6 +305,155 @@ defmodule Durable.Integration.AtomicInputTest do
 
       assert answer == {:error, :not_found}
       assert [%{status: :timeout, response: nil}] = inputs(id, "answer")
+    end
+  end
+
+  # The real timeout sweep, against an answer that commits after the sweep read
+  # the input. The answer is held inside its transaction (a trigger sleeps on
+  # the run's resume write, with the input row locked and answered but not yet
+  # committed); the sweep reads the input as still pending, and blocks on that
+  # row. When the answer commits, the sweep gets the row: it must find it
+  # answered and write nothing.
+  describe "the timeout sweep against an answer that commits first" do
+    setup %{config: config} do
+      # The sweep is its own process: it needs a real connection too.
+      Sandbox.mode(@repo, :auto)
+      on_exit(fn -> Sandbox.mode(@repo, :manual) end)
+      start_supervised!({TimeoutWorker, config: config, interval: 3_600_000})
+      :ok
+    end
+
+    defp expire(id, name) do
+      past = DateTime.add(DateTime.utc_now(), -60, :second)
+
+      committed(fn ->
+        @repo.update_all(
+          from(p in PendingInput, where: p.workflow_id == ^id and p.input_name == ^name),
+          set: [timeout_at: past]
+        )
+      end)
+    end
+
+    defp hold_resume(id, millis) do
+      committed(fn ->
+        @repo.query!("""
+        CREATE FUNCTION durable.hold_resume_atomic_input() RETURNS trigger AS $$
+        BEGIN PERFORM pg_sleep(#{millis} / 1000.0); RETURN NEW; END $$ LANGUAGE plpgsql
+        """)
+
+        @repo.query!("""
+        CREATE TRIGGER hold_resume_atomic_input BEFORE UPDATE ON durable.workflow_executions
+        FOR EACH ROW
+        WHEN (OLD.id = '#{id}' AND OLD.status = 'waiting' AND NEW.status = 'pending')
+        EXECUTE FUNCTION durable.hold_resume_atomic_input()
+        """)
+      end)
+    end
+
+    defp backends(condition) do
+      committed(fn ->
+        %{rows: [[count]]} =
+          @repo.query!("""
+          SELECT count(*) FROM pg_stat_activity
+          WHERE datname = current_database() AND #{condition}
+          """)
+
+        count
+      end)
+    end
+
+    # The sweep, run to its end while an answer to `name` is held in its
+    # transaction and then let go.
+    defp sweep_during_answer(id, name, answer, config) do
+      expire(id, name)
+      hold_resume(id, 2_000)
+
+      answering =
+        Task.async(fn -> committed(fn -> Durable.provide_input(id, name, answer) end) end)
+
+      assert_eventually(fn -> backends("wait_event = 'PgSleep'") >= 1 end, 5_000, 10)
+
+      TimeoutWorker.check_timeouts(config.name)
+      assert_eventually(fn -> backends("wait_event_type = 'Lock'") >= 1 end, 5_000, 10)
+
+      assert Task.await(answering, 15_000) == :ok
+      # The sweep is a cast: this call returns once it has finished.
+      :sys.get_state(TimeoutWorker.worker_name(config.name))
+    end
+
+    test "an answered input stays answered, and the run isn't resumed by the timeout", %{
+      config: config
+    } do
+      id = waiting(AsksTwice, config)
+      answer = %{"approved" => true}
+
+      sweep_during_answer(id, "first", answer, config)
+
+      assert [%{status: :completed, response: ^answer}] = inputs(id, "first")
+      pending = run(id)
+      assert pending.status == :pending
+      assert pending.context["first"] == answer
+
+      # The run goes on to the second gate; a later sweep leaves it alone.
+      assert run_on(id, config).status == :waiting
+      assert [%{status: :pending}] = inputs(id, "second")
+      expire(id, "second")
+      committed(fn -> @repo.update_all(PendingInput, set: [timeout_at: nil]) end)
+
+      TimeoutWorker.check_timeouts(config.name)
+      :sys.get_state(TimeoutWorker.worker_name(config.name))
+
+      assert [%{status: :completed, response: ^answer}] = inputs(id, "first")
+      assert [%{status: :pending, response: nil}] = inputs(id, "second")
+      waiting = run(id)
+      assert waiting.status == :waiting
+      assert waiting.context["first"] == answer
+    end
+
+    test "the fail outcome doesn't cancel a run whose input was answered", %{config: config} do
+      id = waiting(FailsOnTimeout, config)
+      answer = %{"approved" => true}
+
+      sweep_during_answer(id, "first", answer, config)
+
+      assert [%{status: :completed, response: ^answer}] = inputs(id, "first")
+      resumed = run(id)
+      assert resumed.status == :pending
+      assert resumed.error == nil
+      assert resumed.context["first"] == answer
+
+      done = run_on(id, config)
+      assert done.status == :waiting
+      assert [%{status: :pending}] = inputs(id, "second")
+    end
+
+    # An input still open on a run that is waiting at a later gate: the sweep
+    # closes the input, but the run's wait isn't that one, so the run is left.
+    test "a timeout of an earlier gate's input doesn't touch the run's current wait", %{
+      config: config
+    } do
+      id = waiting(AsksTwice, config)
+      assert committed(fn -> Durable.provide_input(id, "first", %{"n" => 1}) end) == :ok
+      assert run_on(id, config).status == :waiting
+      before = run(id)
+
+      # Re-open the first input, expired.
+      committed(fn ->
+        @repo.update_all(
+          from(p in PendingInput, where: p.workflow_id == ^id and p.input_name == "first"),
+          set: [status: :pending, timeout_at: DateTime.add(DateTime.utc_now(), -60, :second)]
+        )
+      end)
+
+      TimeoutWorker.check_timeouts(config.name)
+      :sys.get_state(TimeoutWorker.worker_name(config.name))
+
+      assert [%{status: :timeout}] = inputs(id, "first")
+      assert [%{status: :pending, response: nil}] = inputs(id, "second")
+      after_sweep = run(id)
+      assert after_sweep.status == :waiting
+      assert after_sweep.context == before.context
+      assert after_sweep.current_step == before.current_step
     end
   end
 end
