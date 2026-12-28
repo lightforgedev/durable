@@ -63,7 +63,11 @@ defmodule Durable.Integration.AtomicInputTest do
   defp truncate! do
     committed(fn ->
       @repo.query!("TRUNCATE durable.workflow_executions RESTART IDENTITY CASCADE")
-      @repo.query!("DROP TRIGGER IF EXISTS refuse_resume_atomic_input ON durable.workflow_executions")
+
+      @repo.query!(
+        "DROP TRIGGER IF EXISTS refuse_resume_atomic_input ON durable.workflow_executions"
+      )
+
       @repo.query!("DROP FUNCTION IF EXISTS durable.refuse_resume_atomic_input()")
     end)
   end
@@ -106,9 +110,7 @@ defmodule Durable.Integration.AtomicInputTest do
 
   defp inputs(id, name) do
     committed(fn ->
-      @repo.all(
-        from(p in PendingInput, where: p.workflow_id == ^id and p.input_name == ^name)
-      )
+      @repo.all(from(p in PendingInput, where: p.workflow_id == ^id and p.input_name == ^name))
     end)
   end
 
@@ -213,6 +215,64 @@ defmodule Durable.Integration.AtomicInputTest do
       assert done.status == :completed
       assert done.context["first"] == %{"n" => 1}
       assert done.context["second"] == %{"n" => 2}
+    end
+  end
+
+  describe "an answer for a run that is no longer waiting" do
+    test "is refused whole: the input stays pending, the run stays as it is", %{config: config} do
+      id = waiting(Asks, config)
+
+      # The run moved on (here: cancelled) while its input row is still open.
+      committed(fn ->
+        @repo.update_all(from(w in WorkflowExecution, where: w.id == ^id),
+          set: [status: :cancelled]
+        )
+      end)
+
+      assert committed(fn -> Durable.provide_input(id, "answer", %{"late" => true}) end) ==
+               {:error, :not_waiting}
+
+      assert [%{status: :pending, response: nil}] = inputs(id, "answer")
+      assert run(id).status == :cancelled
+      refute Map.has_key?(run(id).context, "answer")
+    end
+  end
+
+  describe "an answer against the timeout sweep" do
+    # The sweep writes the input, then the run. An answer that took the run
+    # first and then the input would deadlock with it; taking the input first,
+    # it waits for the sweep and finds the input closed.
+    test "waits for the sweep's transaction and is told the wait is closed", %{config: config} do
+      id = waiting(Asks, config)
+      test = self()
+
+      sweep =
+        Task.async(fn ->
+          committed(fn ->
+            @repo.transaction(fn ->
+              @repo.update_all(
+                from(p in PendingInput, where: p.workflow_id == ^id),
+                set: [status: :timeout]
+              )
+
+              send(test, :input_closed)
+              Process.sleep(1_500)
+
+              @repo.update_all(
+                from(w in WorkflowExecution, where: w.id == ^id),
+                set: [status: :pending]
+              )
+            end)
+          end)
+        end)
+
+      assert_receive :input_closed, 5_000
+
+      answer = committed(fn -> Durable.provide_input(id, "answer", %{"late" => true}) end)
+      Task.await(sweep, 10_000)
+
+      assert answer == {:error, :not_found}
+      assert [%{status: :timeout, response: nil}] = inputs(id, "answer")
     end
   end
 end
