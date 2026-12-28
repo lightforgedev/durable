@@ -1,0 +1,218 @@
+defmodule Durable.Integration.AtomicInputTest do
+  @moduledoc """
+  An answer to a wait and the run's move out of `:waiting` are one write: both
+  land or neither does (aegis-ie3nn.102). Taking the answer used to be its own
+  commit, so a failure before the run was resumed left the input `:completed`
+  and the run `:waiting` for good, and the decision was never delivered.
+
+  Real, committed connections (`Sandbox.unboxed_run/2`), so the row lock is
+  actually contended. Tagged `:integration`: `mix test --only integration`.
+  """
+  use ExUnit.Case, async: false
+
+  @moduletag :integration
+  @moduletag :capture_log
+  @moduletag timeout: 60_000
+
+  import Ecto.Query
+
+  alias Durable.Config
+  alias Durable.Executor
+  alias Durable.Storage.Schemas.{PendingInput, StepExecution, WorkflowExecution}
+  alias Ecto.Adapters.SQL.Sandbox
+
+  @repo Durable.TestRepo
+
+  defmodule Asks do
+    use Durable
+    use Durable.Wait
+
+    workflow "atomic_input_asks" do
+      step(:wait, fn data ->
+        got = wait_for_input("answer", timeout: 3_600_000, timeout_value: "timed out")
+        {:ok, Map.put(data, "got", got)}
+      end)
+    end
+  end
+
+  # Two waits one after the other, under different names.
+  defmodule AsksTwice do
+    use Durable
+    use Durable.Wait
+
+    workflow "atomic_input_asks_twice" do
+      step(:first, fn data ->
+        got = wait_for_input("first", timeout: 3_600_000, timeout_value: "timed out")
+        {:ok, Map.put(data, "first", got)}
+      end)
+
+      step(:second, fn data ->
+        got = wait_for_input("second", timeout: 3_600_000, timeout_value: "timed out")
+        {:ok, Map.put(data, "second", got)}
+      end)
+    end
+  end
+
+  setup do
+    start_supervised!({Durable, repo: @repo, queue_enabled: false, pubsub: :start})
+    truncate!()
+    on_exit(&truncate!/0)
+    %{config: Config.get(Durable)}
+  end
+
+  defp truncate! do
+    committed(fn ->
+      @repo.query!("TRUNCATE durable.workflow_executions RESTART IDENTITY CASCADE")
+      @repo.query!("DROP TRIGGER IF EXISTS refuse_resume_atomic_input ON durable.workflow_executions")
+      @repo.query!("DROP FUNCTION IF EXISTS durable.refuse_resume_atomic_input()")
+    end)
+  end
+
+  defp committed(fun), do: Sandbox.unboxed_run(@repo, fun)
+
+  # Starts the workflow and runs it to its first wait, as the queue would.
+  defp waiting(module, config) do
+    committed(fn ->
+      {:ok, workflow_def} = module.__default_workflow__()
+
+      {:ok, run} =
+        %WorkflowExecution{}
+        |> WorkflowExecution.changeset(%{
+          workflow_module: Atom.to_string(module),
+          workflow_name: workflow_def.name,
+          status: :pending,
+          queue: "default",
+          priority: 0,
+          input: %{},
+          context: %{}
+        })
+        |> @repo.insert()
+
+      Executor.execute_workflow(run.id, config)
+      assert @repo.get!(WorkflowExecution, run.id).status == :waiting
+      run.id
+    end)
+  end
+
+  # What the queue does with a resumed (now :pending) run.
+  defp run_on(id, config) do
+    committed(fn ->
+      Executor.execute_workflow(id, config)
+      @repo.get!(WorkflowExecution, id)
+    end)
+  end
+
+  defp run(id), do: committed(fn -> @repo.get!(WorkflowExecution, id) end)
+
+  defp inputs(id, name) do
+    committed(fn ->
+      @repo.all(
+        from(p in PendingInput, where: p.workflow_id == ^id and p.input_name == ^name)
+      )
+    end)
+  end
+
+  describe "a failure between taking the answer and resuming the run" do
+    test "leaves the input pending and the run waiting, so a retry delivers", %{config: config} do
+      id = waiting(Asks, config)
+
+      # The database refuses the write that would move this run out of :waiting.
+      committed(fn ->
+        @repo.query!("""
+        CREATE FUNCTION durable.refuse_resume_atomic_input() RETURNS trigger AS $$
+        BEGIN RAISE EXCEPTION 'resume refused'; END $$ LANGUAGE plpgsql
+        """)
+
+        @repo.query!("""
+        CREATE TRIGGER refuse_resume_atomic_input BEFORE UPDATE ON durable.workflow_executions
+        FOR EACH ROW
+        WHEN (OLD.id = '#{id}' AND OLD.status = 'waiting' AND NEW.status = 'pending')
+        EXECUTE FUNCTION durable.refuse_resume_atomic_input()
+        """)
+      end)
+
+      assert_raise Postgrex.Error, ~r/resume refused/, fn ->
+        committed(fn -> Durable.provide_input(id, "answer", %{"approved" => true}) end)
+      end
+
+      # Nothing of the answer was kept.
+      assert [%{status: :pending, response: nil}] = inputs(id, "answer")
+      assert run(id).status == :waiting
+      refute Map.has_key?(run(id).context, "answer")
+
+      committed(fn ->
+        @repo.query!("DROP TRIGGER refuse_resume_atomic_input ON durable.workflow_executions")
+      end)
+
+      # The same answer, sent again, now gets through.
+      assert committed(fn -> Durable.provide_input(id, "answer", %{"approved" => true}) end) ==
+               :ok
+
+      assert run(id).status == :pending
+      assert [%{status: :completed, response: %{"approved" => true}}] = inputs(id, "answer")
+
+      done = run_on(id, config)
+      assert done.status == :completed
+      assert done.context["got"] == %{"approved" => true}
+    end
+  end
+
+  describe "the same answer many times at once" do
+    test "resumes the run once", %{config: config} do
+      id = waiting(Asks, config)
+
+      results =
+        1..6
+        |> Enum.map(fn n ->
+          Task.async(fn ->
+            committed(fn -> Durable.provide_input(id, "answer", %{"n" => n}) end)
+          end)
+        end)
+        |> Task.await_many(15_000)
+
+      assert Enum.frequencies(results) == %{:ok => 1, {:error, :not_found} => 5}
+
+      done = run_on(id, config)
+      assert done.status == :completed
+      assert [%{status: :completed, response: response}] = inputs(id, "answer")
+      assert response == done.context["got"]
+
+      # One resume: the step that waited ran to its end once.
+      completed =
+        committed(fn ->
+          @repo.aggregate(
+            from(s in StepExecution, where: s.workflow_id == ^id and s.status == :completed),
+            :count
+          )
+        end)
+
+      assert completed == 1
+    end
+  end
+
+  describe "an answer for a wait the run has left" do
+    test "doesn't touch the wait it is on now", %{config: config} do
+      id = waiting(AsksTwice, config)
+
+      assert committed(fn -> Durable.provide_input(id, "first", %{"n" => 1}) end) == :ok
+      assert run_on(id, config).status == :waiting
+      assert [%{status: :pending}] = inputs(id, "second")
+
+      # The first answer, sent again by a slow or retrying caller.
+      stale = committed(fn -> Durable.provide_input(id, "first", %{"n" => "stale"}) end)
+      assert stale == {:error, :not_found}
+
+      assert [%{status: :completed, response: %{"n" => 1}}] = inputs(id, "first")
+      assert [%{status: :pending, response: nil}] = inputs(id, "second")
+      assert run(id).status == :waiting
+      refute Map.has_key?(run(id).context, "second")
+
+      # The wait it is on is still open, and gets its own answer.
+      assert committed(fn -> Durable.provide_input(id, "second", %{"n" => 2}) end) == :ok
+      done = run_on(id, config)
+      assert done.status == :completed
+      assert done.context["first"] == %{"n" => 1}
+      assert done.context["second"] == %{"n" => 2}
+    end
+  end
+end
